@@ -861,7 +861,7 @@ class AutopilotPatrolRunner:
                 try:
                     return self._loop()
                 except SmoothAltitudeInterrupted as sm_exc:
-                    if (sm_exc.dispatched or not sm_exc.release_confirmed
+                    if (getattr(self.flight, "_held_keys", None) or sm_exc.dispatched or not sm_exc.release_confirmed
                             or sm_exc.reason not in ('frame_stale', 'evidence_deadline', 'current_arrow_missing', 'native_fix_missing')
                             or not self._can_in_place_recover(sm_exc, in_place_recoveries, max_in_place_recoveries)):
                         raise
@@ -1445,6 +1445,28 @@ class AutopilotPatrolRunner:
         self.auto_report["last_tick_timing"] = {}
         return self._timed("control", self._tick_control, now)
 
+    def _stop_for_first_review(self, *, rescan=None):
+        """Only the navigation thread may brake. Never sleep inside a discovery worker."""
+        from src.map.first_sighting_review import cancel_auto_move
+        released = self.clock.perf_counter()
+        key = cancel_auto_move(self.task, clock=self.clock)
+        self.est.on_brake(released, self.clock.perf_counter()-released)
+        self._pending_brake_tap = False
+        self._halt()
+        started = self.clock.perf_counter()
+        settled = self.task._review_first_sightings(clock=self.clock, nav=self, rescan=rescan)
+        now = self.clock.perf_counter()
+        self.est.hold_in_place(settled if settled is not None else started, now)
+        self._event(dict(event='first_sighting_review', at=now, cursor=self.brain.cursor,
+                         brake_key=key, seconds=now-started))
+        if self.brain.phase in ('align', 'cruise', 'pivot'):
+            self.brain.resume(now, 'first_sighting_review')
+        self._stage = None
+        self._resume_after_first_review()
+
+    def _resume_after_first_review(self):
+        self._resume()
+
     def _tick_control(self, now):
         self._tick_index += 1
         self._tick_arrow = self._tick_fix = None
@@ -1454,6 +1476,11 @@ class AutopilotPatrolRunner:
             return capped
         self._timed("drain", self._drain)
         self._sync_hold(now)
+        store = getattr(getattr(self.task, '_discoveries', None), 'sightings', None)
+        if (getattr(store, 'review_requested', False) is True
+                and getattr(store, 'defer_first_review', lambda: False)() is not True):
+            self._stop_for_first_review()
+            return None
         if self.brain.cursor < len(self.route) and self.route[self.brain.cursor].get('ground_arrival'):
             self.cursor = self.brain.cursor
             return self._ground_handoff()
@@ -1788,12 +1815,14 @@ class AutopilotPatrolRunner:
         trial = getattr(self.task, '_perception_trial', None)
         if shared_icons:
             source_context = self.task._special_frame_source(frame, stamp)
-        elif trial is not None:
+        elif trial is not None or getattr(self.task, '_minimap_review', None) is not None:
+            # Freeze frame identity before copying pixels for the legacy discovery worker.
             metadata = self.task.metadata_for_frame(frame)
             valid_source = metadata is not None and metadata.timestamp == stamp
             source_context = dict(frame_id=f'{self.task._first_out.name}:{metadata.sequence}' if valid_source else None,
                                   captured_at=stamp, run_id=self.task._first_out.name,
-                                  route_id=getattr(self.task, '_patrol_active_route_id', None), epoch=trial.epoch)
+                                  route_id=getattr(self.task, '_patrol_active_route_id', None),
+                                  epoch=getattr(trial, 'epoch', None))
         shared = frame.copy()
         st = self.est.state(stamp)
         now = self.clock.perf_counter()
@@ -2810,6 +2839,14 @@ class AutopilotPatrolRunner:
 
     def _request(self, cmd):
         if cmd.request == "done":
+            target = getattr(self.task, '_patrol_rescan', None)
+            if isinstance(target, dict) and target.get('status') == 'en_route':
+                from src.map.patrol_rescan import confirmed_near
+                store = self.task._discoveries.sightings
+                if confirmed_near(store.records, target, store.units):
+                    target['status'] = 'confirmed_on_approach'
+                else:
+                    self._stop_for_first_review(rescan=target)
             return self._result("complete")
         if cmd.request == "fail":
             message = f"{self.scheme_label} 安全停止：" + (cmd.reason or "未知原因")
@@ -3095,7 +3132,8 @@ class AutopilotPatrolRunner:
         self.report["calibration_strategy"]["bigmap_midroute_fixes"] += 1
         position = measurement.position.as_tuple()
         self.est.observe_anchor(position, error, measurement.captured_at)
-        self.brain.on_anchor(self.clock.perf_counter(), position, error, captured_at=measurement.captured_at)
+        self.brain.on_anchor(self.clock.perf_counter(), position, error,
+                             confirm=reason != 'vertical_recovery', captured_at=measurement.captured_at)
         self.auto_report["stats"]["anchors"] += 1
         self._event(dict(event="bigmap_anchor", at=measurement.captured_at, reason=reason, x=position[0],
                          y=position[1], error=error, frames=frames,

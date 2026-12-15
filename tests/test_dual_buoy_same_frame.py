@@ -26,7 +26,7 @@ class _DummyClock:
 def _make_journal(now_ts: float = 1700000000.0) -> DiscoveryJournal:
     j = object.__new__(DiscoveryJournal)
     j._shared_runtime = types.SimpleNamespace(
-        lock=threading.RLock(),
+        lock=threading.RLock(), source_lock=threading.Lock(),
         sources={
             now_ts: {
                 'frame_id': 24703,

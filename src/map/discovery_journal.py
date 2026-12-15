@@ -121,6 +121,7 @@ class DiscoveryJournal:
         self.boss_sites = list(boss_sites) if boss_sites is not None else known_boss_sites(map_id)
         self.fixed_catalog = fixed_catalog
         self.sightings = sightings
+        self._separate_cores = getattr(sightings, 'require_first_review', False) is True
         # 提取所有已知 3D 刷新点（含 Boss 刷新点）用于 3D 浮标距离投影
         pts_3d = []
         for cand in (getattr(sightings, 'candidates', None) or ()):
@@ -509,7 +510,7 @@ class DiscoveryJournal:
                                 candidate_points_3d=self._spawn_points_3d if label == 'special' else None,
                             )
                             proj_xy = [round(tx, 1), round(ty, 1)]
-                            if label == 'special':
+                            if label == 'special' and 'first_review' not in row:
                                 row['position'] = proj_xy
                                 row['estimated_world'] = proj_xy
                                 row['edge_clamped'] = False
@@ -532,9 +533,10 @@ class DiscoveryJournal:
                                 self._egg_dirty = True
             # v78：3D 浮标双轨兜底（小地图疑似转正 + 小地图完全漏检时在玩家当前位置建档显示半透明虚线问号）
             if result.status == 'ok' and result.readings:
-                pose_ev = state.fixes.get(result.captured_at)
+                pose_time = result.captured_at
+                pose_ev = state.fixes.get(pose_time)
                 if pose_ev is None and state.fixes:
-                    pose_ev = next(reversed(state.fixes.values()))
+                    pose_time, pose_ev = next(reversed(state.fixes.items()))
                 pxy = (pose_ev.get('position') if isinstance(pose_ev, dict)
                        else getattr(pose_ev, 'position', None)) if pose_ev is not None else None
                 now_ts = float(result.captured_at)
@@ -556,6 +558,8 @@ class DiscoveryJournal:
                     cat_counts[_rd.category] = cat_counts.get(_rd.category, 0) + 1
 
                 def _buoy_row_compatible(rr, dm_val):
+                    if (rr.get('first_review') or {}).get('status') == 'linked':
+                        return False
                     if abs(float(rr.get('capture_timestamp') or rr.get('last_seen') or 0.0) - now_ts) > 4.0:
                         return False
                     bt = rr.get('bearing_track') or ()
@@ -607,7 +611,7 @@ class DiscoveryJournal:
                     recent_row = matched_row_by_idx.get(idx_rd)
                     if recent_row is not None:
                         recent_row['ocr_distance_m'] = dm
-                        if cat == 'special':
+                        if cat == 'special' and 'first_review' not in recent_row:
                             recent_row['world_buoy_confirmed'] = True
                         recent_row['buoy_icon_center'] = rd_center
                         if same_cat_cnt >= 2:
@@ -617,7 +621,7 @@ class DiscoveryJournal:
                                 del co_ids[:-16]
                         if rd_crop_fname and cat == 'special':
                             recent_row.setdefault('images', {})['world_buoy'] = rd_crop_fname
-                        if cat == 'special' and dm <= 120 and (
+                        if cat == 'special' and 'first_review' not in recent_row and dm <= 120 and (
                             recent_row.get('suspected')
                             or recent_row.get('classification') in ('special_kibo_candidate', 'special_kibo_suspected', 'unknown_flashing')
                         ):
@@ -717,7 +721,7 @@ class DiscoveryJournal:
                                             recent_row['coordinate_status'] = 'region_merged_evidence'
                                         if cat == 'egg':
                                             recent_row['unconfirmed'] = False
-                                        else:
+                                        elif 'first_review' not in recent_row:
                                             recent_row['suspected'] = False
                                             recent_row['classification'] = 'special_kibo'
                             except Exception as exc:
@@ -757,6 +761,8 @@ class DiscoveryJournal:
                     def _is_fallback_dup(rr):
                         if (cat, id(rr)) in claimed_row_keys:
                             return False
+                        if (rr.get('first_review') or {}).get('status') == 'linked':
+                            return False
                         if rr.get('source') != 'world_marker_fallback':
                             return False
                         if rr.get('frame_id') == result.frame_id:
@@ -764,7 +770,7 @@ class DiscoveryJournal:
                         if result.frame_id in (rr.get('co_frame_buoy_ids') or ()):
                             return False
                         return (
-                            abs(float(rr.get('last_seen') or 0.0) - now_ts) <= 10.0
+                            abs(float(rr.get('last_buoy_stamp') or rr.get('last_seen') or 0.0) - now_ts) <= 10.0
                             or (isinstance(rr.get('player_pose'), (list, tuple)) and len(rr['player_pose']) == 2
                                 and math.hypot(rr['player_pose'][0] - px, rr['player_pose'][1] - py) <= 80.0 * self.units)
                         )
@@ -772,7 +778,11 @@ class DiscoveryJournal:
                     dup = next((rr for rr in reversed(target_rows) if _is_fallback_dup(rr)), None)
                     if dup is not None:
                         claimed_row_keys.add((cat, id(dup)))
-                        dup['last_seen'] = now_ts
+                        if 'first_review' in dup:
+                            dup['last_buoy_stamp'] = now_ts
+                            dup['last_seen'] = self._clock.time() - max(0., self._clock.perf_counter()-now_ts)
+                        else:
+                            dup['last_seen'] = now_ts
                         dup['observations'] = int(dup.get('observations') or 1) + 1
                         dup['ocr_distance_m'] = dm
                         dup['buoy_icon_center'] = rd_center
@@ -814,7 +824,14 @@ class DiscoveryJournal:
                             rec['image'] = f"special_icons/{rd_crop_fname}"
                         self.sightings.records.append(rec)
                         claimed_row_keys.add((cat, id(rec)))
-                        self._log(f"3D 浮标兜底发现疑似特殊奇波（距约 {dm}m，玩家位置 x {px:.1f} · y {py:.1f}）", notify=True)
+                        if getattr(self.sightings, 'require_first_review', False):
+                            # Probe timestamps are monotonic, the discovery day uses wall time.
+                            captured = self._clock.time() - max(0., self._clock.perf_counter()-now_ts)
+                            rec.update(first_seen=captured, last_seen=captured, last_buoy_stamp=now_ts,
+                                       buoy_pose_fresh=abs(pose_time-now_ts) <= 1.)
+                            self.sightings.request_first_review(rec)
+                        else:
+                            self._log(f"3D 浮标兜底发现疑似特殊奇波（距约 {dm}m，玩家位置 x {px:.1f} · y {py:.1f}）", notify=True)
                     # 奇波蛋必须绑定已知目录站点；仅见 3D 浮标缺少小地图方位且无法唯一绑定，不再在玩家位置生成未绑定的 world_egg 兜底记录。
             self._publish_live_snapshot()
 
@@ -1085,7 +1102,7 @@ class DiscoveryJournal:
                             record['coordinate_status'] = 'region_merged_evidence'
                         if label == 'egg':
                             record['unconfirmed'] = False
-                        else:
+                        elif record.get('suspected') is False and 'first_review' not in record:
                             record['suspected'] = False
                             record['classification'] = 'special_kibo'
                 except Exception as exc:
@@ -1121,6 +1138,8 @@ class DiscoveryJournal:
     def reset_shared_icon_tracking(self, reason='context_changed'):
         state = self._shared_runtime
         with state.lock:
+            self._unknown_flash_buf = []
+            self._suspected_special_buf = []
             state.epoch += 1
             self._live_snapshot = None
             self._live_context = None
@@ -1375,7 +1394,8 @@ class DiscoveryJournal:
         if icons and self.sightings is not None:
             new_ids = self.sightings.observe(icons, frame, pose=pose, pose_error=pose_error,
                                              pose_verified=verified, timestamp=stamp, world_visible=True,
-                                             confirmed=confirmed, persist=False)
+                                             confirmed=confirmed, persist=False, frame_id=frame_id or frame_stamp,
+                                             run_id=run_id, route_id=route_id)
             self._unnotified_ids.extend(new_ids)
             self._attach_bearing_tracks(icons, tracks, stamp)
             for icon, track in zip(icons, tracks):
@@ -1442,7 +1462,7 @@ class DiscoveryJournal:
     def _arbitrate_special_cnn(self, candidates, eggs, cnn_eggs, rejected, *, scale):
         """局部裁片重叠且双向唯一才比较来源；未知光斑不能给任何类别刷新票。"""
         neutral = getattr(self.detector, 'cnn_diagnostics', {}).get('neutral_candidates', ())
-        gate = 18*scale  # 沿用共享跟踪的异类唯一性范围，补偿裁片中心在呼吸期的偏移。
+        gate = (10 if self._separate_cores else 18)*scale
 
         def unique_pairs(left, right):
             links = [[j for j, other in enumerate(right) if math.dist(center, other) <= gate]
@@ -1453,7 +1473,11 @@ class DiscoveryJournal:
         neutral_centers = [tuple(row['center']) for row in neutral]
         raw_centers = [self._shared_center(egg) for egg in eggs]
         model_centers = [self._shared_center(egg) for egg in cnn_eggs]
-        deferred_raw = {i for i, _ in unique_pairs(raw_centers, neutral_centers)}
+        # 图标本体已通过蛋检测，金色光圈与其同心时只保留蛋，不再发出未知闪烁。
+        # 单独的光圈、偏心光斑都不能给蛋加票。
+        deferred_raw = {i for i, j in unique_pairs(raw_centers, neutral_centers)
+                        if not (self._separate_cores and neutral[j].get('shape') == 'golden_ring'
+                                and math.dist(raw_centers[i], neutral_centers[j]) <= 5*scale)}
         deferred_model = {i for i, _ in unique_pairs(model_centers, neutral_centers)}
         for i in deferred_raw:
             rejected.append((raw_centers[i], 'neutral', 'ambiguous_glare'))
@@ -1488,12 +1512,13 @@ class DiscoveryJournal:
             return False
         neutral = getattr(self.detector, 'cnn_diagnostics', {}).get('neutral_candidates', ())
         for xy, _, reason in rejected:
-            gate = (18 if reason == 'cnn_model_class_conflict' else 6)*scale
+            overlap = (10 if self._separate_cores else 18)*scale
+            gate = overlap if reason == 'cnn_model_class_conflict' else 6*scale
             if math.dist(center, xy) > gate:
                 continue
             if reason.startswith('cnn_'):
-                nearby = [row for row in neutral if math.dist(center, row['center']) <= 18*scale
-                          and math.dist(xy, row['center']) <= 18*scale]
+                nearby = [row for row in neutral if math.dist(center, row['center']) <= overlap
+                          and math.dist(xy, row['center']) <= overlap]
                 if len(nearby) == 1:
                     continue  # 同一未知光斑的偏心类别结果不能推翻已确认 witness。
             if (reason == 'cnn_model_class_conflict' or label == 'special'
@@ -1513,6 +1538,9 @@ class DiscoveryJournal:
                 state.tracker = MultiIconTracker()
             else:
                 state.tracker = icon_tracking.SharedIconTracker()
+            if self._separate_cores:
+                state.tracker.CLASS_GATE = 10.
+                state.tracker.NEIGHBOR_GATE = min(state.tracker.NEIGHBOR_GATE, 10.)
         # 跟踪器没有反证参数；在入口及当前测量出口撤销同中心明确类别冲突。
         # 不 reset 全部轨迹，不清除相邻蛋，也不刷新来源或 witness 时效。
         vetoed = []
@@ -1629,8 +1657,7 @@ class DiscoveryJournal:
                 continue
             kept_eggs.append(egg_item)
         # 低置信度特殊奇波候选（CNN 处于疑似区间）：
-        # 必须满足：同位置 >=2 次观测（0.3s~4.0s）、局部确有紫色图标像素（过滤纯金白奇波蛋闪光）、
-        # 且当前帧及近 4s 内同方位/同位置无已识别奇波蛋，才记为疑似特殊奇波。
+        # 巡航只在图标核心重合时排除。同方向的蛋和特殊奇波可以同时存在。
         unmatched_glares = [
             row for row in (result.diagnostics.get('neutral_pending') or ())
             if isinstance(row, dict) and row.get('status') != 'existing_identity_supported'
@@ -1655,6 +1682,8 @@ class DiscoveryJournal:
             and len((e.get('icon') or {}).get('center')) == 2
         ]
         def _near_recent_egg(pt):
+            if self._separate_cores:
+                return any(math.dist(pt, oc) <= core_gate for oc in near_confirmed)
             if any(math.dist(pt, oc) <= 28.0 for oc in near_confirmed) or any(math.dist(pt, ec) <= 28.0 for ec in recent_egg_centers):
                 return True
             if recent_egg_bearings:
@@ -1664,12 +1693,18 @@ class DiscoveryJournal:
                 if any(abs((brg0 - eb + 180.0) % 360.0 - 180.0) <= 22.0 for eb in recent_egg_bearings):
                     return True
             return False
+        core_gate = 10. * frame.shape[0] / 1080.
+        def _nearby_track(buf, pt):
+            gate = core_gate if self._separate_cores else 22.
+            return min((b for b in buf if b['last_t'] < stamp and math.dist(pt, b['center']) <= gate),
+                       key=lambda b: math.dist(pt, b['center']), default=None)
+
         def _has_purple_core(pt):
             try:
                 import cv2 as _cv2
                 from src.image.minimap_special_icon import _purple_mask
                 cx0, cy0 = int(round(pt[0])), int(round(pt[1]))
-                r0 = max(8, int(round(12 * frame.shape[0] / 1080.0)))
+                r0 = round((7 if self._separate_cores else 12) * frame.shape[0] / 1080.)
                 y0, y1 = max(0, cy0 - r0), min(frame.shape[0], cy0 + r0)
                 x0, x1 = max(0, cx0 - r0), min(frame.shape[1], cx0 + r0)
                 roi0 = frame[y0:y1, x0:x1, :3]
@@ -1717,7 +1752,7 @@ class DiscoveryJournal:
                 sc = (float(cand['center'][0]), float(cand['center'][1]))
                 if _near_recent_egg(sc) or not _has_purple_core(sc):
                     continue
-                hit = next((b for b in sbuf if math.dist(sc, b['center']) <= 22.0), None)
+                hit = _nearby_track(sbuf, sc)
                 if hit is None:
                     hit = dict(center=sc, first_t=stamp, last_t=stamp, count=1,
                                max_conf=float(cand.get('confidence', 0.0)), emitted=False)
@@ -1740,7 +1775,7 @@ class DiscoveryJournal:
                             center=sc,
                             bbox=(int(round(sc[0] - 16)), int(round(sc[1] - 16)), 32, 32),
                             confidence=float(hit['max_conf']),
-                            edge_clamped=bool(minimap_icon_edge_clamped(sc, frame.shape)),
+                            edge_clamped=minimap_icon_edge_clamped((ox, oy), scale=frame.shape[0] / 1080.),
                             pixel_offset=(ox, oy),
                             bearing_deg=bearing,
                         )
@@ -1748,14 +1783,10 @@ class DiscoveryJournal:
                         # 之前调用的 record() 在本类不存在，异常被吞导致疑似记录从未落盘。
                         self.sightings.observe([obs], frame, pose=pose, pose_error=pose_error,
                                                pose_verified=verified, timestamp=stamp,
-                                               world_visible=True, confirmed=False, persist=False)
-                        for rec in reversed(getattr(self.sightings, 'records', ())):
-                            if (rec.get('last_seen') == stamp
-                                    and tuple((rec.get('icon') or {}).get('center', ())) == tuple(obs.center)):
-                                rec['classification'] = 'special_kibo_suspected'
-                                rec['suspected'] = True
-                                rec['suspected_reason'] = 'cnn_borderline'
-                                break
+                                               world_visible=True, confirmed=False, persist=False,
+                                               frame_id=frame_id, run_id=state.context[0] if state.context else None,
+                                               route_id=state.context[2] if state.context else None,
+                                               suspected_reason=cand.get('reason') or 'cnn_borderline')
                     except Exception:
                         pass
         # 闪烁但未被 CNN 归类为蛋/特殊的中性光斑：同位置出现 >=2 次（0.3s~3.5s）且附近无已确认/疑似/近期蛋目标时，记为 unknown_flashing（地图显示圈+问号）
@@ -1767,9 +1798,9 @@ class DiscoveryJournal:
             near_any = near_confirmed + emitted_suspected_centers
             for g in unmatched_glares:
                 gc = (float(g['center'][0]), float(g['center'][1]))
-                if _near_recent_egg(gc) or any(math.dist(gc, oc) <= 24.0 for oc in near_any):
+                if _near_recent_egg(gc) or any(math.dist(gc, oc) <= (core_gate if self._separate_cores else 24.) for oc in near_any):
                     continue
-                hit = next((b for b in buf if math.dist(gc, b['center']) <= 22.0), None)
+                hit = _nearby_track(buf, gc)
                 if hit is None:
                     buf.append(dict(center=gc, first_t=stamp, last_t=stamp, count=1, emitted=False))
                 else:
@@ -1788,19 +1819,16 @@ class DiscoveryJournal:
                                 center=gc,
                                 bbox=(int(round(gc[0] - 16)), int(round(gc[1] - 16)), 32, 32),
                                 confidence=0.0,
-                                edge_clamped=bool(minimap_icon_edge_clamped(gc, frame.shape)),
+                                edge_clamped=minimap_icon_edge_clamped((ox, oy), scale=frame.shape[0] / 1080.),
                                 pixel_offset=(ox, oy),
                                 bearing_deg=bearing,
                             )
                             self.sightings.observe([obs], frame, pose=pose, pose_error=pose_error,
                                                    pose_verified=verified, timestamp=stamp,
-                                                   world_visible=True, confirmed=False, persist=False)
-                            for rec in reversed(getattr(self.sightings, 'records', ())):
-                                if (rec.get('last_seen') == stamp
-                                        and tuple((rec.get('icon') or {}).get('center', ())) == tuple(obs.center)):
-                                    rec['classification'] = 'unknown_flashing'
-                                    rec['suspected'] = True
-                                    break
+                                                   world_visible=True, confirmed=False, persist=False,
+                                                   frame_id=frame_id, run_id=state.context[0] if state.context else None,
+                                                   route_id=state.context[2] if state.context else None,
+                                                   suspected_reason='unknown_flashing')
                         except Exception:
                             pass
         # 共享模块自己保有限轨迹；适配历史也不能无限累计。
@@ -2093,7 +2121,7 @@ class DiscoveryJournal:
         self._weak_signals_dirty = True
 
     def flush_weak_signals(self):
-        if not self._weak_signals_dirty or self.egg_path is None:
+        if not getattr(self, '_weak_signals_dirty', False) or self.egg_path is None:
             return
         path = Path(self.egg_path).parent / 'weak_signals.json'
         try:
@@ -2119,9 +2147,19 @@ class DiscoveryJournal:
         store = self.sightings
         if store is None:
             return
+        waiting_for_confirmation = []
         for identity in self._unnotified_ids:
             record = next((r for r in store.records if r["id"] == identity), None)
             if record is None:
+                continue
+            verdict = (record.get('first_review') or {}).get('status')
+            if verdict in ('other', 'linked'):
+                continue
+            if verdict == 'pending':
+                waiting_for_confirmation.append(identity)
+                continue
+            if record.get('suspected') and 'strict_special_witnesses' in record:
+                waiting_for_confirmation.append(identity)
                 continue
             boss = record.get('boss_site')
             if boss is not None:
@@ -2151,13 +2189,14 @@ class DiscoveryJournal:
                 spot = snap['best']['position']
                 coords = f"方位交会推测刷新点 x {spot[0]:.1f} · y {spot[1]:.1f}"
             self._log(f"特殊奇波图标发现 [{identity}] {coords}（未确认物种）", notify=True)
-        self._unnotified_ids = []
+        self._unnotified_ids = waiting_for_confirmation
         self._pending.clear()
         # 大世界浮标及其OCR复核暂停；只保存小地图本身的确认与关联证据。
         store.flush()
-        self.report["special_discoveries"] = store.records
+        self.report["special_discoveries"] = [r for r in store.records
+            if (r.get('first_review') or {}).get('status') not in ('pending', 'other', 'linked')]
         self.report["special_sightings_file"] = str(store.path)
-        count = len(store.records)
+        count = len(self.report["special_discoveries"])
         if count != self._displayed_count:
             self._show_count(count, store.path)
             self._displayed_count = count
